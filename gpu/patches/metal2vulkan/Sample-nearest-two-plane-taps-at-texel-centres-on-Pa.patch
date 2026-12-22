@@ -12,7 +12,7 @@ Signed-off-by: Dajiben <yesiliwulan@gmail.com>
  .../metal2vulkan-runtime/src/driver_bugs.rs   | 26 ++++++++-
  crates/metal2vulkan-runtime/src/floor.rs      |  3 +
  crates/metal2vulkan-runtime/src/render.rs     |  2 +
- .../src/tests/driver_bugs.rs                  | 33 ++++++++++-
+ .../src/tests/driver_bugs.rs                  | 38 +++++++++++-
  .../src/tests/one_path.rs                     | 10 +++-
  crates/metal2vulkan/src/lower/sampler/mod.rs  |  1 +
  .../metal2vulkan/src/lower/sampler/planes.rs  | 10 +++-
@@ -22,7 +22,8 @@ Signed-off-by: Dajiben <yesiliwulan@gmail.com>
  .../src/pipeline/compile/tests.rs             |  1 +
  .../metal2vulkan/src/pipeline/lower_inputs.rs |  3 +
  .../src/tests/engine_ycbcr_planes.rs          | 30 ++++++++++
- 14 files changed, 175 insertions(+), 10 deletions(-)
+ crates/metal2vulkan/tests/api_signatures.tsv  |  2 +
+ 15 files changed, 182 insertions(+), 10 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
 index 57a4c40751f38f0cd969dc70c1054fb279b97896..1472b5c341de6804649f7b3b7a7ada33fa31bdb3 100644
@@ -47,7 +48,7 @@ index 57a4c40751f38f0cd969dc70c1054fb279b97896..1472b5c341de6804649f7b3b7a7ada33
              raster_order: capabilities.raster_order,
              raster_order_all: capabilities.raster_order && arm_proprietary,
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 455415bb6452417ba703e3fd4014398ec30fa1af..ca265aa36752082845ac20625b3789685328e9f7 100644
+index 455415bb6452417ba703e3fd4014398ec30fa1af..d764900b95737570695b02cf40aaafc2a18b9b2d 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
 @@ -63,6 +63,14 @@ macro_rules! rows {
@@ -82,7 +83,7 @@ index 455415bb6452417ba703e3fd4014398ec30fa1af..ca265aa36752082845ac20625b378968
 +            row.bug != DriverBug::LinearPlaneFetch
 +                || model
 +                    .split(|b| !b.is_ascii_alphanumeric() && *b != b'-')
-+                    .any(|word| word == b"Mali-G610")
++                    .any(|word| word == b"PanVK-G610" || word == b"Mali-G610")
 +        })
          .filter(|row| row.fixed.is_none_or(|fixed| version < fixed))
          .filter(|row| {
@@ -125,14 +126,13 @@ index 96e7a93a5316a0d98462f1178fe7e7962d2a0411..577160c6b6d36332a7d83ab333599861
      }
      let lowered = lower_stages(core, descriptor, &keys, budget, entries);
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index a80c3e92766dd48c605334825d74bbbdb760948d..83914b96ceb09f229eb69c7c35c95b68d7d07d13 100644
+index a80c3e92766dd48c605334825d74bbbdb760948d..98e8efebd00aec62a930d005f475554c9c244e3c 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-@@ -315,7 +315,18 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
-         let mali_r49p1 = driver.driver_id == vk::DriverId::ARM_PROPRIETARY
-             && version == 0x0c40_1000
-             && !MALI_R49P1_03BET0_VERIFIED.contains(&info);
--        let want: &[DriverBug] = if mali_r49p1 {
+@@ -301,6 +301,15 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+         // the driver's properties; `driver` lives through the call.
+         unsafe { vk_instance.get_physical_device_properties2(physical.raw(), &mut properties) };
+         let version = properties.properties.driver_version;
 +        let g610 = properties
 +            .properties
 +            .device_name_as_c_str()
@@ -140,15 +140,23 @@ index a80c3e92766dd48c605334825d74bbbdb760948d..83914b96ceb09f229eb69c7c35c95b68
 +                model
 +                    .to_bytes()
 +                    .split(|b| !b.is_ascii_alphanumeric() && *b != b'-')
-+                    .any(|word| word == b"Mali-G610")
++                    .any(|word| word == b"PanVK-G610" || word == b"Mali-G610")
 +            });
+         let info = driver
+             .driver_info_as_c_str()
+             .map_or(&[][..], std::ffi::CStr::to_bytes);
+@@ -315,7 +324,9 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+         let mali_r49p1 = driver.driver_id == vk::DriverId::ARM_PROPRIETARY
+             && version == 0x0c40_1000
+             && !MALI_R49P1_03BET0_VERIFIED.contains(&info);
+-        let want: &[DriverBug] = if mali_r49p1 {
 +        let want: &[DriverBug] = if g610 && driver.driver_id == vk::DriverId::MESA_PANVK {
 +            &[DriverBug::LinearPlaneFetch, DriverBug::OptimalColorAfbc]
 +        } else if mali_r49p1 {
              &[
                  DriverBug::OptimalColorAfbc,
                  DriverBug::DeclaredSharedHeapCoherence,
-@@ -342,3 +353,23 @@ fn panvk_optimal_color_afbc_bug() {
+@@ -342,3 +353,28 @@ fn panvk_optimal_color_afbc_bug() {
      let bugs = applying_to(vk::DriverId::MESA_PANVK, 0, b"");
      assert_eq!(bugs, vec![DriverBug::OptimalColorAfbc]);
  }
@@ -166,6 +174,11 @@ index a80c3e92766dd48c605334825d74bbbdb760948d..83914b96ceb09f229eb69c7c35c95b68
 +        };
 +        applying(&props, &driver).contains(&DriverBug::LinearPlaneFetch)
 +    };
++    assert!(affected(vk::DriverId::MESA_PANVK, b"PanVK-G610"));
++    assert!(affected(vk::DriverId::MESA_PANVK, b"PanVK-G610 MC4"));
++    assert!(!affected(vk::DriverId::MESA_PANVK, b"PanVK-G6100"));
++    assert!(!affected(vk::DriverId::MESA_PANVK, b"PanVK-G710"));
++    assert!(!affected(vk::DriverId::ARM_PROPRIETARY, b"PanVK-G610"));
 +    assert!(affected(vk::DriverId::MESA_PANVK, b"Mali-G610 MC4"));
 +    assert!(affected(vk::DriverId::MESA_PANVK, b"PanVK (Mali-G610)"));
 +    assert!(!affected(vk::DriverId::MESA_PANVK, b"Mali-G6100"));
@@ -427,3 +440,23 @@ index 1288779b190efda8c0692c2011def5ac78c8015d..7aea06c809c52a9416d505a1cb7d42f4
 +    }
 +    assert!(ran > 0);
 +}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index b13c0adf54d0519bb42f472739b639cc00c43b7e..c81e6e53f563144cdc6c10effe50ef0266d73099 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -2855,6 +2855,7 @@ field	metal2vulkan::pipeline::LoweringInputs.rotated_colors	pub rotated_colors:
+ field	metal2vulkan::pipeline::LoweringInputs.rotated_factors	pub rotated_factors: BTreeMap<u32, [FactorLane; 4]>
+ field	metal2vulkan::pipeline::LoweringInputs.rotated_weights	pub rotated_weights: bool
+ field	metal2vulkan::pipeline::LoweringInputs.sample_mask	pub sample_mask: Option<[u32; 4]>
++field	metal2vulkan::pipeline::LoweringInputs.sample_plane_centres	pub sample_plane_centres: bool
+ field	metal2vulkan::pipeline::LoweringInputs.signed_color_attachments	pub signed_color_attachments: BTreeSet<u32>
+ field	metal2vulkan::pipeline::LoweringInputs.stage_input	pub stage_input: Option<StageInputDescriptor>
+ field	metal2vulkan::pipeline::LoweringInputs.storage_constant_buffers	pub storage_constant_buffers: BTreeSet<SlotRef>
+@@ -9381,6 +9382,7 @@ variant	metal2vulkan-runtime::YCbCrRange::Full	Full
+ variant	metal2vulkan-runtime::YCbCrRange::Video	Video
+ variant	metal2vulkan-runtime::floor::DriverBug::BlockingSyncFdExport	BlockingSyncFdExport
+ variant	metal2vulkan-runtime::floor::DriverBug::DeclaredSharedHeapCoherence	DeclaredSharedHeapCoherence
++variant	metal2vulkan-runtime::floor::DriverBug::LinearPlaneFetch	LinearPlaneFetch
+ variant	metal2vulkan-runtime::floor::DriverBug::LinearPlanePitch	LinearPlanePitch
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleTileRead	MultisampleTileRead
+ variant	metal2vulkan-runtime::floor::DriverBug::OptimalColorAfbc	OptimalColorAfbc
