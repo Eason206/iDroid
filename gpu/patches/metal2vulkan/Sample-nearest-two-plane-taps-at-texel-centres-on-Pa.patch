@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dajiben <yesiliwulan@gmail.com>
+Date: Tue, 22 Dec 2026 21:27:47 +0500
+Subject: [PATCH] Sample nearest two-plane taps at texel centres on PanVK G610
+
+On the Redmi Note 13 Pro+ the implicit fragment sample of a linear photo surface can fetch zero codes. Use LOD-zero nearest samples at the already addressed luma and chroma centres for the affected driver and model. Preserve the four chroma weights, integer conversion and border selection. Distinguish the lowering in the shader key.
+
+Upstream-Status: Pending
+Signed-off-by: Dajiben <yesiliwulan@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     |  4 ++
+ .../metal2vulkan-runtime/src/driver_bugs.rs   | 26 ++++++++-
+ crates/metal2vulkan-runtime/src/floor.rs      |  3 +
+ crates/metal2vulkan-runtime/src/render.rs     |  2 +
+ .../src/tests/driver_bugs.rs                  | 33 ++++++++++-
+ .../src/tests/one_path.rs                     | 10 +++-
+ crates/metal2vulkan/src/lower/sampler/mod.rs  |  1 +
+ .../metal2vulkan/src/lower/sampler/planes.rs  | 10 +++-
+ .../metal2vulkan/src/lower/sampler/select.rs  |  1 +
+ .../metal2vulkan/src/lower/texture/planes.rs  | 58 +++++++++++++++++--
+ .../metal2vulkan/src/pipeline/compile/key.rs  |  3 +
+ .../src/pipeline/compile/tests.rs             |  1 +
+ .../metal2vulkan/src/pipeline/lower_inputs.rs |  3 +
+ .../src/tests/engine_ycbcr_planes.rs          | 30 ++++++++++
+ 14 files changed, 175 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 57a4c40751f38f0cd969dc70c1054fb279b97896..1472b5c341de6804649f7b3b7a7ada33fa31bdb3 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -326,6 +326,7 @@ pub(crate) struct Core {
+     pub(crate) tile_image_color_read: bool,
+     /// Whether multisampled passes must use subpass inputs instead of tile reads.
+     avoid_multisample_tile_read: bool,
++    pub(crate) sample_plane_centres: bool,
+     /// Device creation enabled unified image layouts (`floor::Capabilities::unified_layouts`):
+     /// every image's home is the general layout, and a pass, blit, copy or staging write uses an
+     /// image there with no move ([`home`](Self::home)).
+@@ -1388,6 +1389,9 @@ impl Device {
+             loop_enable,
+             tile_image_color_read: capabilities.tile_image_color_read,
+             avoid_multisample_tile_read,
++            sample_plane_centres: capabilities
++                .driver_bugs
++                .contains(&floor::DriverBug::LinearPlaneFetch),
+             unified_layouts: capabilities.unified_layouts,
+             raster_order: capabilities.raster_order,
+             raster_order_all: capabilities.raster_order && arm_proprietary,
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 455415bb6452417ba703e3fd4014398ec30fa1af..ca265aa36752082845ac20625b3789685328e9f7 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -63,6 +63,14 @@ macro_rules! rows {
+ 
+ /// The table.
+ const ROWS: &[Row] = rows! {
++    // Linear two-plane photos on the Redmi Note 13 Pro+. Restrict this
++    // open range to the reported model in rows_for.
++    DriverBug {
++        bug: DriverBug::LinearPlaneFetch,
++        driver: vk::DriverId::MESA_PANVK,
++        versions: 0..,
++        repro: "https://github.com/tiann/iDroid/pull/3965",
++    },
+     // PowerVR DXT 26.1@6967606 aborts in vkCreateGraphicsPipelines for a fragment
+     // reading its colour with OpColorAttachmentReadEXT and SampleId. The same
+     // shaders compile using the sampled attachment path. Only this build verified.
+@@ -193,9 +201,20 @@ const ROWS: &[Row] = rows! {
+ 
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
+ /// `driverInfo` bytes `info`, in the table's order.
++#[cfg(test)]
+ pub(crate) fn applying_to(driver: vk::DriverId, version: u32, info: &[u8]) -> Vec<DriverBug> {
++    rows_for(driver, version, info, &[])
++}
++
++fn rows_for(id: vk::DriverId, version: u32, info: &[u8], model: &[u8]) -> Vec<DriverBug> {
+     (ROWS.iter())
+-        .filter(|row| row.driver == driver && row.first <= version)
++        .filter(|row| row.driver == id && row.first <= version)
++        .filter(|row| {
++            row.bug != DriverBug::LinearPlaneFetch
++                || model
++                    .split(|b| !b.is_ascii_alphanumeric() && *b != b'-')
++                    .any(|word| word == b"Mali-G610")
++        })
+         .filter(|row| row.fixed.is_none_or(|fixed| version < fixed))
+         .filter(|row| {
+             !row.driver_info_exclude
+@@ -215,5 +234,8 @@ pub(crate) fn applying(
+     let info = vulkan12
+         .driver_info_as_c_str()
+         .map_or(&[][..], std::ffi::CStr::to_bytes);
+-    applying_to(vulkan12.driver_id, properties.driver_version, info)
++    let model = properties
++        .device_name_as_c_str()
++        .map_or(&[][..], std::ffi::CStr::to_bytes);
++    rows_for(vulkan12.driver_id, properties.driver_version, info, model)
+ }
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 23ea650f45e3cdd9f5e510953dcfb3ef45208b64..e8977180f7ad76b5ceaf5eff7804b3c7c7773cad 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1334,6 +1334,9 @@ pub(crate) struct Queried {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ #[non_exhaustive]
+ pub enum DriverBug {
++    /// Fetches of linear two-plane photo textures can return zeros. Read the
++    /// same addressed texels through a nearest sampler at their centres.
++    LinearPlaneFetch,
+     /// Exporting a pending fence as a sync file can block submission until an earlier
+     /// semaphore wait completes. Keep the completion thread on the timeline wait.
+     BlockingSyncFdExport,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 96e7a93a5316a0d98462f1178fe7e7962d2a0411..577160c6b6d36332a7d83ab3335998615a5061b1 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2536,6 +2536,8 @@ fn lowered_content(
+         inputs.chroma_pairs = crate::pipeline::chroma_slots(Stage::Fragment, chroma.slots[1]);
+         inputs.chroma_handles = chroma.handles;
+         inputs.two_plane_slots = crate::pipeline::chroma_slots(Stage::Fragment, chroma.planes[1]);
++        inputs.sample_plane_centres = core.sample_plane_centres
++            && (chroma.plane_handles || !inputs.two_plane_slots.is_empty());
+         inputs.two_plane_handles = chroma.plane_handles;
+     }
+     let lowered = lower_stages(core, descriptor, &keys, budget, entries);
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index a80c3e92766dd48c605334825d74bbbdb760948d..83914b96ceb09f229eb69c7c35c95b68d7d07d13 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -315,7 +315,18 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+         let mali_r49p1 = driver.driver_id == vk::DriverId::ARM_PROPRIETARY
+             && version == 0x0c40_1000
+             && !MALI_R49P1_03BET0_VERIFIED.contains(&info);
+-        let want: &[DriverBug] = if mali_r49p1 {
++        let g610 = properties
++            .properties
++            .device_name_as_c_str()
++            .is_ok_and(|model| {
++                model
++                    .to_bytes()
++                    .split(|b| !b.is_ascii_alphanumeric() && *b != b'-')
++                    .any(|word| word == b"Mali-G610")
++            });
++        let want: &[DriverBug] = if g610 && driver.driver_id == vk::DriverId::MESA_PANVK {
++            &[DriverBug::LinearPlaneFetch, DriverBug::OptimalColorAfbc]
++        } else if mali_r49p1 {
+             &[
+                 DriverBug::OptimalColorAfbc,
+                 DriverBug::DeclaredSharedHeapCoherence,
+@@ -342,3 +353,23 @@ fn panvk_optimal_color_afbc_bug() {
+     let bugs = applying_to(vk::DriverId::MESA_PANVK, 0, b"");
+     assert_eq!(bugs, vec![DriverBug::OptimalColorAfbc]);
+ }
++
++#[test]
++fn linear_plane_fetch_is_model_and_driver_specific() {
++    let affected = |driver_id, name: &[u8]| {
++        let mut props = vk::PhysicalDeviceProperties::default();
++        for (out, &b) in props.device_name.iter_mut().zip(name) {
++            *out = b as _;
++        }
++        let driver = vk::PhysicalDeviceVulkan12Properties {
++            driver_id,
++            ..Default::default()
++        };
++        applying(&props, &driver).contains(&DriverBug::LinearPlaneFetch)
++    };
++    assert!(affected(vk::DriverId::MESA_PANVK, b"Mali-G610 MC4"));
++    assert!(affected(vk::DriverId::MESA_PANVK, b"PanVK (Mali-G610)"));
++    assert!(!affected(vk::DriverId::MESA_PANVK, b"Mali-G6100"));
++    assert!(!affected(vk::DriverId::MESA_PANVK, b"Mali-G710"));
++    assert!(!affected(vk::DriverId::ARM_PROPRIETARY, b"Mali-G610 MC4"));
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index c59ed75a7738a662a8b6dda67c6d8a6dd3675823..4eb8e9105cf0305cc6c286a46072ff4db8bb1518 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -140,7 +140,15 @@ const ALLOWED: &[(&str, &str)] = &[
+     ),
+     (
+         "metal2vulkan-runtime/src/driver_bugs.rs",
+-        "applying_to(vulkan12.driver_id, properties.driver_version, info)",
++        ".device_name_as_c_str()",
++    ),
++    (
++        "metal2vulkan-runtime/src/driver_bugs.rs",
++        "fn rows_for(id: vk::DriverId, version: u32, info: &[u8], model: &[u8]) -> Vec<DriverBug> {",
++    ),
++    (
++        "metal2vulkan-runtime/src/driver_bugs.rs",
++        "rows_for(vulkan12.driver_id, properties.driver_version, info, model)",
+     ),
+     // The translator's `DeviceDescription`, which carries the identity for reports; nothing that
+     // derives reads it (`from_queries_derives_one_profile_whatever_the_identity`).
+diff --git a/crates/metal2vulkan/src/lower/sampler/mod.rs b/crates/metal2vulkan/src/lower/sampler/mod.rs
+index dedcfac2289833b0441b58b2d14a3e1729315f91..4552c6b14b1cf9acaeb3f3a444d7a24a2fbb6093 100644
+--- a/crates/metal2vulkan/src/lower/sampler/mod.rs
++++ b/crates/metal2vulkan/src/lower/sampler/mod.rs
+@@ -598,6 +598,7 @@ pub enum PixelPosition {
+ /// A sampling operation on a combined image sampler, or on a heap element through a heap sampler.
+ #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+ pub struct Sampling {
++    pub sample_plane_centres: bool,
+     pub source: Source,
+     pub op: SampleOp,
+     /// The plane coordinate: `lanes` floats.
+diff --git a/crates/metal2vulkan/src/lower/sampler/planes.rs b/crates/metal2vulkan/src/lower/sampler/planes.rs
+index e25e5d2bc8ae455993be83e97fdc2b0b47d1e73c..3a25859affef38560b84dc1660095a0ff4b17311 100644
+--- a/crates/metal2vulkan/src/lower/sampler/planes.rs
++++ b/crates/metal2vulkan/src/lower/sampler/planes.rs
+@@ -117,7 +117,15 @@ fn metal_value(
+     };
+     match gather {
+         Some(component) => planes::gathered(fb, held, images, sample, component, flags),
+-        None => planes::sampled(fb, held, images, sample, flags, native),
++        None => planes::sampled(
++            s.sample_plane_centres && sample.1.lod.is_none() && sample.1.grad.is_none(),
++            fb,
++            held,
++            images,
++            sample,
++            flags,
++            native,
++        ),
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan/src/lower/sampler/select.rs b/crates/metal2vulkan/src/lower/sampler/select.rs
+index f3e2da577edf3a07c0d3375a10b5f76443370787..d7ed68e3bd3e81472c3cfe9f6620498856ea2c28 100644
+--- a/crates/metal2vulkan/src/lower/sampler/select.rs
++++ b/crates/metal2vulkan/src/lower/sampler/select.rs
+@@ -2027,6 +2027,7 @@ fn select_one(
+     }
+     let clamp_reference = clamps_reference(cx, comparison, sampler)?;
+     let sampling = Sampling {
++        sample_plane_centres: cx.inputs.sample_plane_centres,
+         source,
+         op,
+         coord: id(cx, coord)?,
+diff --git a/crates/metal2vulkan/src/lower/texture/planes.rs b/crates/metal2vulkan/src/lower/texture/planes.rs
+index 9b23747c3bed8296dbd84ce5aa501bdb284d7f0e..bea64de057e264ca0d173e54b27e80b0e0fa3137 100644
+--- a/crates/metal2vulkan/src/lower/texture/planes.rs
++++ b/crates/metal2vulkan/src/lower/texture/planes.rs
+@@ -1231,6 +1231,7 @@ fn offset_of(fb: &mut FunctionBuilder<'_>, ops: &ImageOperands) -> BResult<Optio
+ /// Metal's texel (a `vec4` of `f32`) at `at` (a `uvec2`) of the texture held as its planes
+ /// `planes`, or the border colour `k` (an `f32`, 0 or 1) with alpha 1 where `outside`.
+ fn texel_or_border(
++    centres: bool,
+     fb: &mut FunctionBuilder<'_>,
+     held: &Held,
+     planes: Planes,
+@@ -1242,8 +1243,9 @@ fn texel_or_border(
+         lod: Some(zero),
+         ..ImageOperands::default()
+     };
+-    let luma = fb.fetch(planes.luma, at, &level)?;
+-    let exact = texel(fb, held, (luma, planes.chroma), at)?;
++    let sampler = centres.then_some(planes.sampler);
++    let luma = plane_tap(fb, planes.luma, at, &level, sampler)?;
++    let exact = reconstruct(fb, held, (luma, planes.chroma), at, sampler)?;
+     match outside {
+         Flag::Known(false) => Ok(exact),
+         _ => {
+@@ -1314,7 +1316,7 @@ pub(crate) fn gathered(
+     for ((x, x_out), (y, y_out)) in [(s0, t1), (s1, t1), (s1, t0), (s0, t0)] {
+         let at = fb.composite_construct(uv2, &[x, y])?;
+         let outside = x_out.or(fb, y_out)?;
+-        let v = texel_or_border(fb, held, planes, (at, outside), k)?;
++        let v = texel_or_border(false, fb, held, planes, (at, outside), k)?;
+         lanes_out.push(fb.composite_extract(v, &[component])?);
+     }
+     fb.composite_construct(fv4, &lanes_out)
+@@ -1328,6 +1330,7 @@ pub(crate) fn gathered(
+ /// coordinate, converted ([`sampled_texel`]), with the border's share where the taps reach past
+ /// a border edge.
+ pub(crate) fn sampled(
++    centres: bool,
+     fb: &mut FunctionBuilder<'_>,
+     held: &Held,
+     planes: Planes,
+@@ -1373,7 +1376,7 @@ pub(crate) fn sampled(
+     let nearest = |fb: &mut FunctionBuilder<'_>| -> BResult<SValue> {
+         let at = fb.composite_construct(uv2, &[s.at, t.at])?;
+         let outside = s.outside.or(fb, t.outside)?;
+-        texel_or_border(fb, held, planes, (at, outside), k)
++        texel_or_border(centres, fb, held, planes, (at, outside), k)
+     };
+     let linear = |fb: &mut FunctionBuilder<'_>| -> BResult<SValue> {
+         // Where neither axis clamps, the luma plane's sample is the device's own.
+@@ -1490,6 +1493,51 @@ pub(crate) fn texel(
+     held: &Held,
+     (luma, chroma): (SValue, SValue),
+     at: SValue,
++) -> BResult<SValue> {
++    reconstruct(fb, held, (luma, chroma), at, None)
++}
++
++// The caller has already applied Metal addressing. Only the nearest branch
++// supplies a sampler. Use the actual extent of each plane, including odd sizes.
++fn plane_tap(
++    fb: &mut FunctionBuilder<'_>,
++    image: SValue,
++    at: SValue,
++    ops: &ImageOperands,
++    sampler: Option<SValue>,
++) -> BResult<SValue> {
++    let Some(sampler) = sampler else {
++        return fb.fetch(image, at, ops);
++    };
++    let f = f32_ty(fb)?;
++    let fv2 = fb.module().ty(SType::Vector { elem: f, len: 2 })?;
++    let zero = ku(fb, 0)?;
++    let size = fb.query(ImageQuery::SizeLod(zero), image)?;
++    let dims = fb.convert(ConvOp::ConvertUToF, size, fv2)?;
++    let pos = fb.convert(ConvOp::ConvertUToF, at, fv2)?;
++    let half = lanes(fb, f, &[u64::from(0.5f32.to_bits()); 2])?;
++    let centre = fb.binary(BinOp::FAdd, pos, half)?;
++    let coord = fb.binary(BinOp::FDiv, centre, dims)?;
++    let si = fb.sampled_image(image, sampler)?;
++    let lod = lanes(fb, f, &[0])?;
++    fb.sample(
++        si,
++        coord,
++        None,
++        false,
++        &ImageOperands {
++            lod: Some(lod),
++            ..Default::default()
++        },
++    )
++}
++
++fn reconstruct(
++    fb: &mut FunctionBuilder<'_>,
++    held: &Held,
++    (luma, chroma): (SValue, SValue),
++    at: SValue,
++    sampler: Option<SValue>,
+ ) -> BResult<SValue> {
+     let u = u32_ty(fb)?;
+     let uv2 = fb.module().ty(SType::Vector { elem: u, len: 2 })?;
+@@ -1523,7 +1571,7 @@ pub(crate) fn texel(
+     let mut sum = lanes(fb, u, &[8; 2])?;
+     for (column, line, weight) in [(x0, y0, 9), (x1, y0, 3), (x0, y1, 3), (x1, y1, 1)] {
+         let site = fb.composite_construct(uv2, &[column, line])?;
+-        let t = fb.fetch(chroma, site, &ops)?;
++        let t = plane_tap(fb, chroma, site, &ops, sampler)?;
+         let pair = fb.vector_shuffle(t, t, &[0, 1])?;
+         let c = codes(fb, pair, 2, eight)?;
+         let k = lanes(fb, u, &[weight; 2])?;
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+index dd2d21b6d215b2e8d463026c4b69765622e89c52..2f0fa27de1f2ed9c293c22463cd4d0c61daf57b8 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -468,6 +468,9 @@ pub fn function_key(
+     if inputs.two_plane_handles {
+         h.bytes(b"two-plane-handles");
+     }
++    if inputs.sample_plane_centres {
++        h.bytes(b"sample-plane-centres");
++    }
+     if inputs.padded_handles {
+         h.bytes(b"padded-handles");
+     }
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index f7481f0c7d640559d6a082cd1d7dd125f1caf3ab..33608d8b0978efd44bb653ecae4edd2d2a873173 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -680,6 +680,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
+                 .replace(", chroma_handles: false", "")
+                 .replace(", two_plane_slots: {}", "")
+                 .replace(", two_plane_handles: false", "")
++                .replace(", sample_plane_centres: false", "")
+                 .replace(", padded_handles: false", "")
+                 .replace(", input_attachments: {}", "")
+                 .replace(", kept_colors: {}", "")
+diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+index 80d710c39e2b93657f955e9f7662eb59abb90593..842291c32cd2e57bc4190eaafd79905213fce3a1 100644
+--- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
++++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+@@ -789,6 +789,9 @@ pub struct LoweringInputs {
+     /// such image through a handle (`StageInterface::handle_float_images`) compiles as without it.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub two_plane_handles: bool,
++    /// Read addressed nearest plane taps with explicit LOD-zero samples at texel centres.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub sample_plane_centres: bool,
+     /// Lower compute argument-buffer accesses to single-level 2D R10UnormX6 and
+     /// RG10UnormX12 images through their unsigned code views.
+     #[cfg_attr(feature = "serde", serde(default))]
+diff --git a/crates/metal2vulkan/src/tests/engine_ycbcr_planes.rs b/crates/metal2vulkan/src/tests/engine_ycbcr_planes.rs
+index 1288779b190efda8c0692c2011def5ac78c8015d..7aea06c809c52a9416d505a1cb7d42f4d2bcb4d7 100644
+--- a/crates/metal2vulkan/src/tests/engine_ycbcr_planes.rs
++++ b/crates/metal2vulkan/src/tests/engine_ycbcr_planes.rs
+@@ -207,3 +207,33 @@ fn an_access_without_implicit_derivatives_reads_the_second_plane_only_in_a_branc
+     }
+     assert!(ran > 0);
+ }
++
++#[test]
++fn nearest_plane_centres_replace_only_five_fetches() {
++    let Some(bc) = fixture("mip_level_sampling") else {
++        return;
++    };
++    let mut normal = LowerInputs::new();
++    normal.two_plane_slots.insert(SlotRef {
++        stage: Stage::Fragment,
++        ..SLOT
++    });
++    let mut centres = normal.clone();
++    centres.sample_plane_centres = true;
++    let mut ran = 0;
++    for (_, p) in committed_profiles().expect("profiles") {
++        if !p.second_planes() {
++            continue;
++        }
++        let a = compile_with(&bc, "mip_implicit_fragment", &p, &normal).unwrap();
++        let b = compile_with(&bc, "mip_implicit_fragment", &p, &centres).unwrap();
++        let count = |words: &[u32], opcode| insts(words).filter(|(op, _)| *op == opcode).count();
++        // One luma tap and all four chroma taps change. Keep implicit filtering.
++        assert_eq!(count(&a.module.words, 95), count(&b.module.words, 95) + 5);
++        assert_eq!(count(&a.module.words, 88) + 5, count(&b.module.words, 88));
++        assert_eq!(count(&a.module.words, 87), count(&b.module.words, 87));
++        link_and_validate(&b, &p).unwrap();
++        ran += 1;
++    }
++    assert!(ran > 0);
++}
